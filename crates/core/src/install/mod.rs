@@ -20,8 +20,13 @@ mod ahead;
 #[cfg(test)]
 mod finish_tests;
 mod launch;
+#[cfg(test)]
+mod layout_tests;
 mod place;
 mod plan;
+mod running;
+#[cfg(test)]
+mod running_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -45,9 +50,9 @@ use crate::paths::Paths;
 use crate::pkgmgr::{Manager, Task, which};
 use crate::platform::{Os, Platform};
 use crate::policy::Block;
-use crate::receipts::{self, Method, Receipt, Verification};
+use crate::receipts::{self, InstalledBy, Method, Receipt, Verification};
 use crate::registry::{App, Index};
-use crate::{Error, Result, bail, github, io_at, net, start_menu, version};
+use crate::{Error, Result, bail, io_at, net, start_menu, version};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -213,7 +218,8 @@ fn keeps_promise(planned: Verification, actual: Verification, file_name: &str) -
 #[derive(Debug, Clone)]
 pub struct Installed {
     pub receipt: Receipt,
-    /// What the user should know: old names that still open the old version.
+    /// What the user should know: old names that still open the old version, or
+    /// that the old version is still running.
     pub note: Option<String>,
 }
 
@@ -300,6 +306,7 @@ pub fn complete(
     interactive: bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Installed> {
+    let before = receipts::load(paths, &plan.id);
     let base = Receipt {
         id: plan.id.clone(),
         name: plan.name.clone(),
@@ -313,11 +320,14 @@ pub fn complete(
         launch: None,
         gui: app.manifest.gui,
         // Updating keeps the names the app has taken over.
-        replaces: receipts::load(paths, &plan.id).map(|r| r.replaces).unwrap_or_default(),
+        replaces: before.as_ref().map(|r| r.replaces.clone()).unwrap_or_default(),
         copies: Default::default(),
         sha256: None,
     };
 
+    let running = before.as_ref().and_then(|r| running::Running::before_update(r, paths));
+
+    let _turn;
     let receipt = match &plan.action {
         Action::Package { manager, package, job } => {
             if let Some(task) = job.task() {
@@ -341,11 +351,13 @@ pub fn complete(
             // What the manager installed, which can be older than the
             // release the plan named.
             let version = manager.installed_version(package).unwrap_or(base.version.clone());
+            _turn = take_turn(paths);
             Receipt {
                 version,
                 method: Method::Package {
                     manager: *manager,
                     package: package.clone(),
+                    installed_by: installed_by(*job, before.as_ref()),
                 },
                 source: format!("{}:{package}", manager.key()),
                 verification: Verification::PackageManager,
@@ -374,6 +386,7 @@ pub fn complete(
             if net::sha256_file(&dl)? != sha {
                 bail!("{file_name} changed on disk after it was downloaded, so nothing was installed.");
             }
+            check.refuse_pulled(&plan.name, &sha)?;
             let verification = sums.verify(check, file_name, &sha)?;
             keeps_promise(plan.verification, verification, file_name)?;
             let base = Receipt {
@@ -387,7 +400,9 @@ pub fn complete(
                 f if f.is_archive() => {
                     progress(Progress::Extract);
                     let files = archive::extract(&dl, *f, &content)?;
+                    let (content, files) = open_nested(content, files, stage.join("inner"))?;
                     progress(Progress::Install);
+                    _turn = take_turn(paths);
                     place(
                         app,
                         host,
@@ -401,10 +416,10 @@ pub fn complete(
                     )?
                 }
                 Format::Binary | Format::AppImage => {
+                    let stem = app.manifest.binaries.first().map(String::as_str).unwrap_or(&plan.id);
                     let name = if *format == Format::AppImage {
-                        format!("{}.AppImage", plan.id)
+                        format!("{stem}.AppImage")
                     } else {
-                        let stem = app.manifest.binaries.first().map(String::as_str).unwrap_or(&plan.id);
                         format!("{stem}{}", host.platform.exe_suffix())
                     };
                     fs::create_dir_all(&content).map_err(io_at("create", &content))?;
@@ -417,6 +432,7 @@ pub fn complete(
                     }];
                     let gui = base.gui || *format == Format::AppImage;
                     progress(Progress::Install);
+                    _turn = take_turn(paths);
                     place(
                         app,
                         host,
@@ -434,6 +450,7 @@ pub fn complete(
                     progress(Progress::Extract);
                     copy_app_from_dmg(&dl, &stage.join("mnt"), &content)?;
                     progress(Progress::Install);
+                    _turn = take_turn(paths);
                     place(
                         app,
                         host,
@@ -447,6 +464,7 @@ pub fn complete(
                     )?
                 }
                 Format::Msi | Format::Installer | Format::Pkg | Format::Deb | Format::Rpm => {
+                    _turn = take_turn(paths);
                     let dir = paths.downloads.join(&plan.id);
                     let _ = fs::remove_dir_all(&dir);
                     fs::create_dir_all(&dir).map_err(io_at("create", &dir))?;
@@ -454,17 +472,25 @@ pub fn complete(
                     move_path(&dl, &dest)?;
                     progress(Progress::Run(format!("Opening {}", format.label())));
                     open_installer(&dest, *format)?;
-                    Receipt {
+                    let mut receipt = Receipt {
                         method: Method::Assisted { format: *format },
                         files: vec![dir],
                         ..base
-                    }
+                    };
+                    keep_old_files(paths, &mut receipt);
+                    receipt
                 }
                 _ => bail!("unsupported format"),
             }
         }
     };
-    finish(paths, receipt, app)
+    let mut done = finish(paths, receipt, app)?;
+    let still = running.and_then(|r| r.note(&done.receipt));
+    done.note = [done.note, still]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a} {b}"));
+    Ok(done)
 }
 
 /// Record what is now on disk and move the old names to it. Once the receipt
@@ -514,8 +540,10 @@ pub fn uninstall(r: &Receipt, paths: &Paths, interactive: bool) -> Result<Remova
 pub fn remove(r: &Receipt, paths: &Paths, interactive: bool) -> Result<Removal> {
     let mut out = Removal::default();
     match &r.method {
-        Method::Package { manager, package } => {
-            manager.command(Task::Remove, package)?.run(interactive)?;
+        Method::Package { manager, package, .. } => {
+            let command = manager.command(Task::Remove, package)?;
+            manager.check_removal(package)?;
+            command.run(interactive)?;
         }
         Method::Assisted { format } => {
             if cfg!(windows) && matches!(format, Format::Msi | Format::Installer) {
@@ -535,6 +563,10 @@ pub fn remove(r: &Receipt, paths: &Paths, interactive: bool) -> Result<Removal> 
         }
         Method::Managed { .. } => {}
     }
+    let _turn = take_turn(paths);
+    recover(paths, &r.id);
+    let saved = receipts::load(paths, &r.id);
+    let r = saved.as_ref().unwrap_or(r);
     let (own, kept) = own_files(r, paths);
     out.kept = kept;
     for p in &own {
@@ -555,6 +587,47 @@ pub fn remove(r: &Receipt, paths: &Paths, interactive: bool) -> Result<Removal> 
     receipts::delete(paths, &r.id)?;
     settle(paths, &r.id);
     Ok(out)
+}
+
+/// An update keeps what the receipt said.
+fn installed_by(job: PackageJob, before: Option<&Receipt>) -> Option<InstalledBy> {
+    match job {
+        PackageJob::Install => Some(InstalledBy::Rustyard),
+        PackageJob::Adopt => Some(InstalledBy::User),
+        PackageJob::Update => match before?.method {
+            Method::Package { installed_by, .. } => installed_by,
+            _ => None,
+        },
+    }
+}
+
+/// [`stop_managing`] without [`give_back_names`].
+pub fn forget(r: &Receipt, paths: &Paths) -> Result<()> {
+    let _turn = take_turn(paths);
+    receipts::delete(paths, &r.id)?;
+    settle(paths, &r.id);
+    Ok(())
+}
+
+/// Forget an app its package manager keeps, and give back its old names. The
+/// app itself is not touched. What to tell the user.
+pub fn stop_managing(r: &Receipt, paths: &Paths) -> Result<String> {
+    let Method::Package { manager, .. } = &r.method else {
+        bail!(
+            "No package manager has {}, so nothing else would update or remove it. Uninstall it instead.",
+            r.name
+        );
+    };
+    forget(r, paths)?;
+    let said = format!(
+        "Rustyard no longer manages {}. It is still installed with {}.",
+        r.name,
+        manager.label()
+    );
+    Ok(match give_back_names(r, paths, true) {
+        (_, Some(note)) => format!("{said} {note}"),
+        (_, None) => said,
+    })
 }
 
 /// Give back the old names of the removed `r`. The app is gone either way, so
@@ -621,8 +694,6 @@ pub fn behind(r: &Receipt, latest: &str) -> Option<String> {
 }
 
 /// Updates known from the (synced) index; costs no network requests.
-/// Package-manager installs are updated through their package manager, see
-/// [`plan_for`].
 pub fn updates(index: &Index, installed: &[Receipt]) -> Vec<Update> {
     installed
         .iter()

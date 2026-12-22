@@ -129,7 +129,7 @@ pub(super) fn layout(title: &str, description: &str, path: &str, body: &str) -> 
         .map(|n| format!(r#"<span class="st" aria-hidden="true">★</span> {} · "#, stars(n)))
         .unwrap_or_default();
     let authors = credits::names();
-    let style = asset("style.css");
+    let (theme, style) = (asset("theme.js"), asset("style.css"));
     let (regular, semibold) = (asset("fonts/Geist-Regular.woff2"), asset("fonts/Geist-SemiBold.woff2"));
     let wordmark = asset("art/wordmark.svg");
     let section = path.split('/').next().unwrap_or_default();
@@ -167,6 +167,7 @@ pub(super) fn layout(title: &str, description: &str, path: &str, body: &str) -> 
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="{regular}" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="{semibold}" as="font" type="font/woff2" crossorigin>
+<script src="{theme}"></script>
 <link rel="stylesheet" href="{style}">
 {SCRIPT_SLOT}</head>
 <body{home_class}>
@@ -253,6 +254,7 @@ mod tests {
     use crate::get_page::get_page;
     use crate::home::home;
     use crate::people::Faces;
+    use crate::requests::Requests;
     use crate::rustyard::{INSTALL_LINE, SAFETY};
     use crate::static_files::FILES;
     use crate::test_support::{ARM_SETUP, ARM_ZIP, SETUP, ZIP, index_with};
@@ -298,7 +300,7 @@ mod tests {
     #[test]
     fn every_page_says_what_it_keeps_and_downloads_say_what_is_checked() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
-        for (path, html) in pages(&index, &Faces::default()) {
+        for (path, html) in pages(&index, &Faces::default(), &Requests::default()) {
             assert!(html.contains(&format!(r#"<p class="quiet">{PRIVACY}</p>"#)), "{path}");
             assert!(html.contains(SCRIPT_SLOT), "{path} has a place for its script");
             assert!(html.contains(r#"<button class="theme-toggle" type="button""#), "{path}");
@@ -327,7 +329,7 @@ mod tests {
     fn every_page_credits_the_people_who_make_rustyard() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
         let names = credits::names();
-        for (path, html) in pages(&index, &Faces::default()) {
+        for (path, html) in pages(&index, &Faces::default(), &Requests::default()) {
             assert!(
                 html.contains(&format!(r#"<meta name="author" content="{names}">"#)),
                 "{path}"
@@ -362,7 +364,7 @@ mod tests {
     fn link_previews_show_the_wide_picture_the_site_serves() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
         assert!(FILES.iter().any(|(n, _)| *n == "art/hero.png"));
-        for (path, html) in pages(&index, &Faces::default()) {
+        for (path, html) in pages(&index, &Faces::default(), &Requests::default()) {
             assert!(
                 html.contains(r#"<meta property="og:image" content="https://rustyard.store/art/hero.png">"#),
                 "{path}"
@@ -377,7 +379,7 @@ mod tests {
     #[test]
     fn links_to_the_repository_tell_github_only_the_site() {
         let index = Index::parse(bundled().as_bytes()).unwrap();
-        for (path, html) in pages(&index, &Faces::default()) {
+        for (path, html) in pages(&index, &Faces::default(), &Requests::default()) {
             assert!(
                 html.contains(r#"<meta name="referrer" content="no-referrer">"#),
                 "{path}"

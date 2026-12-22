@@ -64,6 +64,7 @@ struct Server<R, W> {
     /// Never contact the registry (tests).
     offline: bool,
     next_id: u64,
+    current: Value,
 }
 
 struct Answer {
@@ -119,6 +120,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
             synced: None,
             offline: false,
             next_id: 1,
+            current: Value::Null,
         }
     }
 
@@ -193,13 +195,14 @@ impl<R: BufRead, W: Write> Server<R, W> {
 
     fn handle(&mut self, msg: Value) -> Result<()> {
         let Some(id) = msg.get("id").filter(|_| msg.get("method").is_some()).cloned() else {
-            // Notifications (initialized, cancelled) need no answer, and a
-            // response nobody waits for is dropped.
+            // Notifications need no answer, and a response nobody waits for
+            // is dropped.
             return Ok(());
         };
         let Some(method) = msg["method"].as_str() else {
             return self.send(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32600, "message": "`method` must be a string" } }));
         };
+        self.current = id.clone();
         let reply = match self.dispatch(method, &msg["params"]) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err((code, message)) => {
@@ -264,7 +267,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
             if matches!(name, "install" | "update") {
                 // Like the CLI: look at the registry before changing anything, so
                 // a release maintainers pulled minutes ago is refused.
-                self.ctx.sync(true);
+                self.ctx.sync();
                 self.synced = Some(Instant::now());
             } else if name != "resolve_features" {
                 self.sync_if_old();
@@ -351,7 +354,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// Offline is fine: the cached registry is used.
     fn sync_if_old(&mut self) {
         if self.synced.is_none_or(|t| t.elapsed() > SYNC_EVERY) {
-            self.ctx.sync(true);
+            self.ctx.sync();
             self.synced = Some(Instant::now());
         }
     }
@@ -552,11 +555,16 @@ impl<R: BufRead, W: Write> Server<R, W> {
             bail!("`{id}` was not installed by Rustyard, so Rustyard will not remove it.");
         };
         let mut about = vec![version::titled(&r.name, &r.version), r.method.label()];
-        if let Method::Package { manager, package } = &r.method {
+        if let Method::Package { manager, package, .. } = &r.method {
+            if let Some(why) = r.may_be_the_users() {
+                return Ok(Answer::refuse(format!(
+                    "{why}, so an agent leaves it to the user. Nothing was removed. The user can run `rustyard uninstall {id}` to remove it, or `rustyard unmanage {id}` to keep it without Rustyard."
+                )));
+            }
             let command = manager.command(Task::Remove, package)?.display();
             if let Some(why) = manager_refusal(*manager, package, Task::Remove) {
                 return Ok(Answer::refuse(format!(
-                    "{why} Nothing was removed. Ask the user to run `{command}` in a terminal."
+                    "{why} Nothing was removed. Ask the user to run `rustyard uninstall {id}` in a terminal."
                 )));
             }
             about.push(format!("Command: {command}"));
@@ -616,6 +624,12 @@ impl<R: BufRead, W: Write> Server<R, W> {
             }
             if msg["method"] == "ping" && msg.get("id").is_some() {
                 self.send(&json!({ "jsonrpc": "2.0", "id": msg["id"], "result": {} }))?;
+            } else if msg["method"] == "notifications/cancelled" {
+                let cancelled = &msg["params"]["requestId"];
+                if *cancelled == self.current {
+                    return Ok(Asked::No);
+                }
+                self.pending.retain(|m| m["id"] != *cancelled);
             } else if msg.get("method").is_some() && msg.get("id").is_some() {
                 self.pending.push_back(msg);
             }
@@ -661,6 +675,13 @@ fn manager_refusal(manager: Manager, package: &str, task: Task) -> Option<String
 }
 
 fn refusal(plan: &Plan) -> Option<String> {
+    if plan.adopts() {
+        return Some(format!(
+            "{} is already installed with {}, but not by Rustyard, so an agent leaves it to the user.",
+            plan.name,
+            plan.method_label()
+        ));
+    }
     if let Action::Package { manager, package, job } = &plan.action
         && let Some(task) = job.task()
         && let Some(why) = manager_refusal(*manager, package, task)
@@ -723,7 +744,7 @@ const TOOLS: [Tool; 10] = [
     },
     Tool {
         name: "list_installed",
-        description: "Applications Rustyard installed on this computer, with available updates and any copy that maintainers pulled (remove those).",
+        description: "Applications Rustyard manages on this computer, with available updates and any copy that maintainers pulled (remove those).",
         read_only: true,
     },
     Tool {
@@ -743,7 +764,7 @@ const TOOLS: [Tool; 10] = [
     },
     Tool {
         name: "uninstall",
-        description: "Remove an application Rustyard installed. Never removes programs or files Rustyard did not install, and refuses removals that need administrator rights. Use only when the user asked for it.",
+        description: "Remove an application Rustyard installed. Never removes programs or files Rustyard did not install, nor apps a package manager had before Rustyard managed them, and refuses removals that need administrator rights. Use only when the user asked for it.",
         read_only: false,
     },
 ];
@@ -1335,6 +1356,32 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_leaves_apps_that_may_be_the_users() {
+        for installed_by in [Some(receipts::InstalledBy::User), None] {
+            let dir = std::env::temp_dir().join(format!("rustyard-mcp-adopted-{}", std::process::id()));
+            let _home = Home(dir.clone());
+            installed_bore(&dir);
+            let paths = Paths::under(dir);
+            let mut r = receipts::load(&paths, "bore").unwrap();
+            r.method = Method::Package {
+                manager: Manager::Homebrew,
+                package: "--bad".into(),
+                installed_by,
+            };
+            receipts::save(&paths, &r).unwrap();
+            let mut server = Server::new(
+                Ctx::with_paths(paths.clone()).unwrap(),
+                std::io::Cursor::new(String::new()),
+                Vec::new(),
+            );
+            let answer = server.uninstall("bore").unwrap();
+            assert!(answer.error);
+            assert!(answer.text.contains("leaves it to the user"), "{}", answer.text);
+            assert!(receipts::load(&paths, "bore").is_some());
+        }
+    }
+
+    #[test]
     fn only_an_explicit_yes_approves() {
         for answer in [
             json!({ "action": "accept" }),
@@ -1385,6 +1432,31 @@ mod tests {
         let (out, still) = session_with_bore("reinit", &input);
         assert!(still);
         assert!(out.iter().any(|m| m["method"] == "elicitation/create"));
+    }
+
+    #[test]
+    fn a_cancelled_call_changes_nothing_and_frees_the_server() {
+        let cancel =
+            |id: u64| json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } });
+        let input = [
+            init(true),
+            call(1, "uninstall", json!({ "app": "bore" })),
+            call(2, "uninstall", json!({ "app": "bore" })),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+            cancel(2),
+            cancel(1),
+        ];
+        let (out, still) = session_with_bore("cancelled", &input);
+        assert!(still);
+        assert!(
+            out.iter().any(|m| m["id"] == 3 && m["result"]["tools"].is_array()),
+            "{out:?}"
+        );
+        assert!(!out.iter().any(|m| m["id"] == 2), "{out:?}");
+        let first = out.iter().find(|m| m["id"] == 1).unwrap().to_string();
+        assert!(!first.contains("closed the connection"), "{first}");
+        let asked = out.iter().filter(|m| m["method"] == "elicitation/create").count();
+        assert_eq!(asked, 1);
     }
 
     #[test]
@@ -1442,6 +1514,19 @@ mod tests {
             },
             verification: rustyard_core::receipts::Verification::PackageManager,
             ..plan(false, true, true)
+        }
+    }
+
+    #[test]
+    fn leaves_a_package_the_user_installed_to_the_user() {
+        for manager in [Manager::Homebrew, Manager::Cargo, Manager::Winget] {
+            let mut plan = package(manager, "bore", false);
+            let Action::Package { job, .. } = &mut plan.action else {
+                unreachable!()
+            };
+            *job = install::PackageJob::Adopt;
+            let why = refusal(&plan).unwrap();
+            assert!(why.contains("not by Rustyard"), "{why}");
         }
     }
 
