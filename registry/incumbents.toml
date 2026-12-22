@@ -2194,3 +2194,9 @@ name = "Steam"
 maker = "Valve"
 commands = ["steam"]
 apps = ["Steam"]
+
+[[incumbent]]
+id = "hand2note"
+name = "Hand2Note"
+aliases = ["H2N", "Hand2Note 3", "Hand2Note 4"]
+apps = ["Hand2Note", "Hand2Note 4"]
